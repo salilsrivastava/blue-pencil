@@ -14,6 +14,82 @@ const PORT = Number(process.env.PORT) || 3000;
 app.use(express.json({ limit: '4mb' }));
 
 const MODEL_NAME = 'gemini-helium';
+const FALLBACK_MODEL = 'gemini-3.5-flash-lite';
+let heliumCooldownUntil = 0;
+
+function isRateLimitError(err: unknown): boolean {
+  const msg = err instanceof Error ? err.message : String(err);
+  const status = (err as { status?: number })?.status;
+  return (
+    status === 429 ||
+    msg.includes('429') ||
+    msg.includes('RESOURCE_EXHAUSTED') ||
+    msg.toLowerCase().includes('rate limit')
+  );
+}
+
+function parseRetryCooldownMs(err: unknown): number {
+  const msg = err instanceof Error ? err.message : String(err);
+  const minMatch = msg.match(/(\d+)\s*m/i);
+  const secMatch = msg.match(/(\d+)\s*s/i);
+  const minutes = minMatch ? Number(minMatch[1]) : 0;
+  const seconds = secMatch ? Number(secMatch[1]) : 0;
+  const totalMs = (minutes * 60 + seconds) * 1000;
+  if (totalMs > 0) {
+    return Math.min(totalMs, 15 * 60 * 1000);
+  }
+  return 10 * 60 * 1000;
+}
+
+async function runEditorialInteraction(
+  ai: GoogleGenAI,
+  params: {
+    input: string;
+    system_instruction: string;
+    thinking_level?: 'minimal' | 'low' | 'medium' | 'high';
+    response_format?: {
+      type: 'text';
+      mime_type: 'application/json';
+      schema: Record<string, unknown>;
+    };
+  }
+) {
+  const callModel = (model: string, omitHighThinking: boolean) => {
+    const level =
+      omitHighThinking && (params.thinking_level === 'high' || params.thinking_level === 'medium')
+        ? 'low'
+        : params.thinking_level;
+    return ai.interactions.create({
+      model,
+      input: params.input,
+      system_instruction: params.system_instruction,
+      ...(level ? { generation_config: { thinking_level: level } } : {}),
+      store: false,
+      ...(params.response_format ? { response_format: params.response_format } : {}),
+    });
+  };
+
+  if (Date.now() < heliumCooldownUntil) {
+    return callModel(FALLBACK_MODEL, true);
+  }
+
+  try {
+    return await callModel(MODEL_NAME, false);
+  } catch (err) {
+    if (isRateLimitError(err)) {
+      heliumCooldownUntil = Date.now() + parseRetryCooldownMs(err);
+      console.warn(
+        `[gemini] ${MODEL_NAME} rate-limited; falling back to ${FALLBACK_MODEL} temporarily.`
+      );
+      return await callModel(FALLBACK_MODEL, true);
+    }
+    throw err;
+  }
+}
+
+app.get('/api/health', (_req, res) => {
+  res.json({ ok: true });
+});
 
 function getClient(): GoogleGenAI {
   const apiKey = process.env.GEMINI_API_KEY;
@@ -39,10 +115,11 @@ function formatApiError(err: unknown): { status: number; message: string } {
       message: 'Please check your API key in the Settings > Secrets panel.',
     };
   }
-  if (raw.includes('RESOURCE_EXHAUSTED') || raw.includes('429')) {
+  if (isRateLimitError(err)) {
     return {
       status: 429,
-      message: 'API rate limit or quota reached. Please wait a moment and try again.',
+      message:
+        'Free-tier API quota reached for right now. Please wait a few minutes and retry, or select a billing-enabled API key in Settings > Secrets.',
     };
   }
   return {
@@ -130,14 +207,10 @@ Word Count: ${countWords(String(chapterText))}
 ${String(chapterText).slice(0, 45000)}
 --- CHAPTER TEXT END ---`;
 
-    const interaction = await ai.interactions.create({
-      model: MODEL_NAME,
+    const interaction = await runEditorialInteraction(ai, {
       input: prompt,
       system_instruction: systemInstruction,
-      generation_config: {
-        thinking_level: 'medium',
-      },
-      store: false,
+      thinking_level: 'medium',
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -420,14 +493,10 @@ ${customDirection ? `Author's specific direction: ${customDirection}\n` : ''}
 ${String(chapterText).slice(0, 45000)}
 --- END ORIGINAL CHAPTER ---`;
 
-    const interaction = await ai.interactions.create({
-      model: MODEL_NAME,
+    const interaction = await runEditorialInteraction(ai, {
       input: prompt,
       system_instruction: systemInstruction,
-      generation_config: {
-        thinking_level: useLengthTarget && numericTargetWords >= 1600 ? 'high' : 'medium',
-      },
-      store: false,
+      thinking_level: useLengthTarget && numericTargetWords >= 1600 ? 'high' : 'medium',
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -495,8 +564,7 @@ app.post('/api/edit/blurb', async (req, res) => {
     const ai = getClient();
     const personaPrompt = PERSONA_GUIDANCE[persona] ?? PERSONA_GUIDANCE['commercial-hit'];
 
-    const interaction = await ai.interactions.create({
-      model: MODEL_NAME,
+    const interaction = await runEditorialInteraction(ai, {
       input: `Book Title: ${bookTitle}
 Author: ${author}
 Genre: ${genre}
@@ -507,10 +575,7 @@ ${String(sampleText).slice(0, 28000)}`,
       system_instruction: `${personaPrompt}
 
 Write a commercially lethal publishing pitch kit grounded strictly in the provided manuscript excerpt. Avoid hype clichés and hollow adjectives ("gripping masterpiece", "unforgettable journey"). Write clean, concrete, curiosity-driven copy that sells books.`,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      store: false,
+      thinking_level: 'low',
       response_format: {
         type: 'text',
         mime_type: 'application/json',
@@ -603,16 +668,12 @@ ${String(chapterText).slice(0, 18000)}
 
 ${priorTurns ? `Conversation so far:\n${priorTurns}\n\n` : ''}Author's question: ${String(question).trim()}`;
 
-    const interaction = await ai.interactions.create({
-      model: MODEL_NAME,
+    const interaction = await runEditorialInteraction(ai, {
       input: prompt,
       system_instruction: `${personaPrompt}
 
 Answer the author directly in concise, candid, practical editorial prose (120–280 words unless they ask for examples). Reference exact moments, lines, or dynamics from their excerpt whenever available. No fluff, no sycophancy.`,
-      generation_config: {
-        thinking_level: 'low',
-      },
-      store: false,
+      thinking_level: 'low',
     });
 
     const reply = interaction.output_text?.trim();
