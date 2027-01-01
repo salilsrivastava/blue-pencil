@@ -8,7 +8,7 @@ interface WelcomeHeroProps {
   currentBookTitle?: string;
 }
 
-const HERO_IMAGE = '/src/assets/images/editorial_manuscript_desk_1798737001724.jpg';
+const HERO_IMAGE = `${import.meta.env.BASE_URL}src/assets/images/editorial_manuscript_desk_1798737001724.jpg`;
 
 export default function WelcomeHero({
   onImportClick,
