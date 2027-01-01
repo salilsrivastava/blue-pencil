@@ -1,0 +1,6 @@
+{
+  "name": "Blue Pencil",
+  "description": "Senior literary book editor studio for developmental critique, line-level redlines, pacing analysis, and bestseller-ready rewrites.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
